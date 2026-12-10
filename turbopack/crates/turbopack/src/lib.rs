@@ -13,6 +13,7 @@ pub mod transition;
 use std::mem::take;
 
 use anyhow::{Context as _, Result, bail};
+use async_trait::async_trait;
 use module_options::{
     ConfiguredModuleType, ModuleOptions, ModuleOptionsContext, ModuleRule, ModuleRuleEffect,
     ModuleType, RuleCondition,
@@ -1011,6 +1012,7 @@ pub async fn externals_tracing_module_context(
 }
 
 #[turbo_tasks::value_impl]
+#[async_trait]
 impl AssetContext for ModuleAssetContext {
     #[turbo_tasks::function]
     fn compile_time_info(&self) -> Vc<CompileTimeInfo> {
@@ -1046,9 +1048,9 @@ impl AssetContext for ModuleAssetContext {
         Ok(options.with_extended_import_map(*runtime_import_map))
     }
 
-    #[turbo_tasks::function]
     async fn resolve_asset(
-        self: Vc<Self>,
+        &self,
+        this: Vc<Box<dyn AssetContext>>,
         origin_path: FileSystemPath,
         request: Vc<Request>,
         resolve_options: Vc<ResolveOptions>,
@@ -1063,11 +1065,10 @@ impl AssetContext for ModuleAssetContext {
             resolve_options,
         );
 
-        let mut result = self.process_resolve_result(*result.to_resolved().await?, reference_type);
-        let this = self.await?;
-        if this.is_types_resolving_enabled().await? {
+        let mut result = this.process_resolve_result(*result.to_resolved().await?, reference_type);
+        if self.is_types_resolving_enabled().await? {
             let types_result = type_resolve(
-                Vc::upcast(PlainResolveOrigin::new(Vc::upcast(self), origin_path)),
+                Vc::upcast(PlainResolveOrigin::new(this, origin_path)),
                 request,
             );
 

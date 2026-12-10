@@ -29,7 +29,7 @@ use turbopack_core::{
     asset::{Asset, AssetContent},
     changed::any_source_content_changed_of_module,
     chunk::{ChunkingContext, ChunkingContextExt, EvaluatableAsset},
-    context::{AssetContext, ProcessResult},
+    context::{AssetContext, ProcessResult, resolve_asset},
     file_source::FileSource,
     ident::{AssetIdent, is_redundant_rename},
     issue::{Issue, IssueExt, IssueSeverity, IssueSource, IssueStage, StyledString},
@@ -378,14 +378,15 @@ async fn loaders_changed(
         .await?
         .iter()
         .map(async |loader| {
-            let result = asset_context
-                .resolve_asset(
-                    origin_path.clone(),
-                    Request::parse(Pattern::Constant(loader.loader.clone())),
-                    options,
-                    ReferenceType::Loader,
-                )
-                .await?;
+            let result = resolve_asset(
+                asset_context,
+                origin_path.clone(),
+                Request::parse(Pattern::Constant(loader.loader.clone())),
+                options,
+                ReferenceType::Loader,
+            )
+            .await?
+            .await?;
             result
                 .primary_modules_raw_iter()
                 .map(|m| any_source_content_changed_of_module(*m).to_resolved())

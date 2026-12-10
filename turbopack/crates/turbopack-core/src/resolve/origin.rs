@@ -6,7 +6,10 @@ use turbo_tasks::{ResolvedVc, Upcast, Vc};
 use turbo_tasks_fs::FileSystemPath;
 
 use super::{ModuleResolveResult, options::ResolveOptions, parse::Request};
-use crate::{context::AssetContext, reference_type::ReferenceType};
+use crate::{
+    context::{AssetContext, resolve_asset},
+    reference_type::ReferenceType,
+};
 
 /// A location where resolving can occur from. It carries some meta information
 /// that are needed for resolving from here.
@@ -61,12 +64,14 @@ where
         let origin = Vc::upcast_non_strict::<Box<dyn ResolveOrigin>>(self)
             .into_trait_ref()
             .await?;
-        Ok(origin.asset_context().resolve_asset(
+        resolve_asset(
+            *origin.asset_context(),
             origin.origin_path(),
             *request.to_resolved().await?,
             *options.to_resolved().await?,
             reference_type,
-        ))
+        )
+        .await
     }
 
     async fn with_transition(

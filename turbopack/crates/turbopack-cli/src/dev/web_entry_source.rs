@@ -7,7 +7,7 @@ use turbopack_browser::{BrowserChunkingContext, react_refresh::assert_can_resolv
 use turbopack_cli_utils::runtime_entry::{RuntimeEntries, RuntimeEntry};
 use turbopack_core::{
     chunk::{ChunkableModule, ChunkingContext, EvaluatableAsset, SourceMapSourceType},
-    context::AssetContext,
+    context::resolve_asset,
     environment::Environment,
     file_source::FileSource,
     module::Module,
@@ -146,8 +146,8 @@ pub async fn create_web_entry_source(
             let origin_path = origin_path.clone();
             async move {
                 let ty = ReferenceType::Entry(EntryReferenceSubType::default());
-                asset_context
-                    .resolve_asset(origin_path, request, resolve_options, ty)
+                resolve_asset(*asset_context, origin_path, request, resolve_options, ty)
+                    .await?
                     .await?
                     .first_module()
                     .await

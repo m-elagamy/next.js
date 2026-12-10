@@ -1,4 +1,5 @@
 use anyhow::Result;
+use async_trait::async_trait;
 use turbo_rcstr::RcStr;
 use turbo_tasks::{ResolvedVc, Vc};
 use turbo_tasks_fs::FileSystemPath;
@@ -18,6 +19,7 @@ pub struct NoopAssetContext {
 }
 
 #[turbo_tasks::value_impl]
+#[async_trait]
 impl AssetContext for NoopAssetContext {
     #[turbo_tasks::function]
     fn compile_time_info(&self) -> Vc<CompileTimeInfo> {
@@ -36,9 +38,9 @@ impl AssetContext for NoopAssetContext {
         Ok(ResolveOptions::default().cell())
     }
 
-    #[turbo_tasks::function]
     async fn resolve_asset(
-        self: Vc<Self>,
+        &self,
+        _this: Vc<Box<dyn AssetContext>>,
         _origin_path: FileSystemPath,
         _request: Vc<Request>,
         _resolve_options: Vc<ResolveOptions>,

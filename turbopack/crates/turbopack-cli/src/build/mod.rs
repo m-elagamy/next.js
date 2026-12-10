@@ -29,7 +29,7 @@ use turbopack_core::{
         ChunkingConfig, ChunkingContext, ChunkingContextExt, ContentHashing, EmitOption,
         EvaluatableAsset, availability_info::AvailabilityInfo,
     },
-    context::AssetContext,
+    context::resolve_asset,
     environment::{BrowserEnvironment, Environment, ExecutionEnvironment, NodeJsEnvironment},
     ident::AssetIdent,
     issue::{IssueReporter, IssueSeverity, handle_issues},
@@ -395,8 +395,8 @@ async fn build_assets(
                 async move {
                     let ty = ReferenceType::Entry(EntryReferenceSubType::default());
                     let request = request_vc.await?;
-                    asset_context
-                        .resolve_asset(origin_path, request_vc, resolve_options, ty)
+                    resolve_asset(*asset_context, origin_path, request_vc, resolve_options, ty)
+                        .await?
                         .await?
                         .first_module()
                         .await?

@@ -9593,6 +9593,7 @@ name = "turbopack"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bincode",
  "either",
  "regex",
@@ -10241,6 +10242,7 @@ name = "turbopack-test-utils"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bincode",
  "regex",
  "rustc-hash 2.1.1",
