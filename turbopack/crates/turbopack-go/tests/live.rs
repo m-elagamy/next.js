@@ -2094,6 +2094,203 @@ async fn selected_package_bundle_recovers_syntax_errors() -> Result<()> {
     Ok(())
 }
 
+/// Derive the consumer's generated dispatch from the analysis, as a route shim generator does:
+/// the package clause and the handler methods both come from the declarations, so a stale read
+/// would produce a wrong shim rather than just a wrong file list.
+fn go_dispatch_from_declarations(declarations: &GoDeclarations) -> RcStr {
+    let package = declarations
+        .selected_packages
+        .first()
+        .map_or("route", |name| name.as_str());
+    let methods = declarations
+        .selected_functions
+        .iter()
+        .map(|method| format!("\t\"{method}\": {method},"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    RcStr::from(
+        [
+            format!("package {package}"),
+            "func NextGoDispatch() map[string]func() string {".to_owned(),
+            "\treturn map[string]func() string{".to_owned(),
+            methods,
+            "\t}".to_owned(),
+            "}".to_owned(),
+        ]
+        .join("\n"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_declarations_force_retry_before_aliased_bundle() -> Result<()> {
+    let session = Session::new().await?;
+    let directory = "app/[id]";
+    session
+        .write(
+            &format!("{directory}/route.go"),
+            "package api\nfunc GET() string { return \"v1\" }\n",
+        )
+        .await?;
+    let root = FileSystemPath {
+        fs: ResolvedVc::upcast(session.fs),
+        path: rcstr!(""),
+    };
+    let options = session.go_context.options.clone();
+    let tt = session.tt.clone();
+    let alias = rcstr!("app/_next_go_route");
+    let entrypoint = rcstr!("app/_next_go_main/main.go");
+    let module = "example.com/native-fixture";
+    // Read the source generation and analyze it, then generate the dispatch from that analysis.
+    // This is the production composition: declarations -> generated source -> aliased bundle.
+    // The closure returns the task body without starting a top-level task, so a caller can run it
+    // directly (baseline) or as an attempt inside the recovery's own `run_once`.
+    let capture = Arc::new({
+        let root = root.clone();
+        let options = options.clone();
+        let alias = alias.clone();
+        move || {
+            let root = root.clone();
+            let options = options.clone();
+            let alias = alias.clone();
+            let entrypoint = entrypoint.clone();
+            async move {
+                let sources = selected_sources(
+                    root.clone(),
+                    root.join(directory)?,
+                    GoSourceSelection::Directory,
+                    options.clone(),
+                )
+                .resolve()
+                .strongly_consistent()
+                .await?;
+                let declarations = selected_declarations(
+                    sources,
+                    options.clone(),
+                    vec![format!("{directory}/route.go").into()],
+                )
+                .read_strongly_consistent()
+                .await?;
+                let generated = BTreeMap::from([
+                    (
+                        format!("{alias}/zz_next_route_dispatch.go").into(),
+                        go_dispatch_from_declarations(&declarations),
+                    ),
+                    (
+                        entrypoint,
+                        RcStr::from(format!(
+                            "package main\nimport (\n\t\"fmt\"\n\troute \
+                             \"{module}/{alias}\"\n)\nfunc main() {{\n\tfor _, method := range \
+                             []string{{\"GET\", \"POST\"}} {{\n\t\tif handler, ok := \
+                             route.NextGoDispatch()[method]; ok \
+                             {{\n\t\t\tfmt.Print(handler())\n\t\t}}\n\t}}\n}}"
+                        )),
+                    ),
+                ]);
+                Ok((sources, generated))
+            }
+        }
+    });
+    let (sources, generated) = session.tt.run_once(capture()).await?;
+    assert_eq!(generated.len(), 2);
+    let build = |sources: ResolvedVc<GoSourceSet>, generated| {
+        let options = options.clone();
+        let alias = alias.clone();
+        let tt = tt.clone();
+        async move {
+            tt.run_once(async move {
+                selected_package_bundle(sources, options, alias, generated)
+                    .read_strongly_consistent()
+                    .await
+            })
+            .await
+        }
+    };
+    let output = {
+        let session = &session;
+        move |result: turbo_tasks::ReadRef<GoBundleResult>| {
+            let session = session;
+            async move {
+                let bytes = session
+                    .tt
+                    .run_once(async move {
+                        let GoBuildOutcome::Success(file) = &result.outcome else {
+                            anyhow::bail!("unexpected result: {:?}", result.outcome);
+                        };
+                        let file = file.await?;
+                        let FileContent::Content(file) = &*file else {
+                            anyhow::bail!("missing executable");
+                        };
+                        let mut bytes = vec![];
+                        file.read().read_to_end(&mut bytes)?;
+                        anyhow::Ok(bytes)
+                    })
+                    .await?;
+                session.run_bytes(bytes).await
+            }
+        }
+    };
+    // The generation the dispatch was derived from compiles and serves that generation's handler.
+    assert_eq!(
+        output(build(sources, generated.clone()).await?).await?,
+        "v1"
+    );
+    // Add a second handler: this changes the declarations, so the derived dispatch must change too.
+    // A stale dispatch would compile but silently omit POST, which is the hazard this guards.
+    session
+        .write(
+            &format!("{directory}/route.go"),
+            "package api\nfunc GET() string { return \"v2\" }\nfunc POST() string { return \"p2\" \
+             }\n",
+        )
+        .await?;
+    let (current, current_generated) = session.tt.run_once(capture()).await?;
+    assert_ne!(sources, current, "the edit must produce a new generation");
+    assert_ne!(
+        generated, current_generated,
+        "the derived dispatch must be recomputed from the new analysis"
+    );
+    // A stale generation must not publish: the source set carries its own observations, so the
+    // bundle detects the edit before compiling and returns Retry rather than a binary or an error.
+    // Removing the pre-compile short-circuit is not enough to defeat this; the bundle re-checks
+    // its inputs after compiling too.
+    let stale = build(sources, generated.clone()).await?;
+    assert!(
+        matches!(stale.outcome, GoBuildOutcome::Retry),
+        "a stale generation must not publish: {:?}",
+        stale.outcome
+    );
+    // Recovery re-selects and re-analyzes on each attempt, as the production request boundary does.
+    let recovered = session
+        .tt
+        .run_once({
+            let options = options.clone();
+            let alias = alias.clone();
+            let capture = capture.clone();
+            async move {
+                read_with_validated_inputs(
+                    || {
+                        let capture = capture.clone();
+                        let options = options.clone();
+                        let alias = alias.clone();
+                        async move {
+                            let (sources, generated) = capture().await?;
+                            selected_package_bundle(sources, options, alias, generated)
+                                .read_strongly_consistent()
+                                .await
+                        }
+                    },
+                    |value| Some(&**value),
+                )
+                .await
+            }
+        })
+        .await?;
+    // The current generation recovers with its own derived dispatch, including the new handler.
+    assert_eq!(output(recovered).await?, "v2p2");
+    session.stop().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn analyzed_sources_and_generated_dispatch_share_one_identity() -> Result<()> {
     let session = Session::new().await?;
